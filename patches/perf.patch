@@ -1,0 +1,753 @@
+--- a/package/DbyTouch/DbyTouch.cpp
++++ b/package/DbyTouch/DbyTouch.cpp
+@@ -4695,12 +4695,12 @@
+ extern "C" void dby38_touch_status(char *,unsigned);
+ extern "C" void dby38_touch_status(char *out,unsigned cap){
+     const unsigned disabled=__atomic_load_n(&fifo38Disabled,__ATOMIC_ACQUIRE);
+-    snprintf(out,cap,"DBY-U38 FIFO: live=%u complete=%u disabled=%u firstChunk=%u release=%x",
++    snprintf(out,cap,"DBY-U39 FIFO: live=%u complete=%u disabled=%u firstChunk=%u release=%x",
+         __atomic_load_n(&fifo38Run,__ATOMIC_ACQUIRE),__atomic_load_n(&fifo38OK,__ATOMIC_RELAXED),
+         disabled,__atomic_load_n(&fifo38First,__ATOMIC_RELAXED),__atomic_load_n(&fifo38Release,__ATOMIC_RELAXED));
+ }
+ extern "C" void dby_touch_status(char *,unsigned);
+ extern "C" void dby_touch_status(char *out,unsigned cap) {
+-    snprintf(out,cap,"DBY-U38 TP: proj=1300 entry=%d stage=%u clk=%u/%u spi=%x id=%x read=%x upload=%x fw=%x frames=%u bad=%u contacts=%u",
++    snprintf(out,cap,"DBY-U39 TP: proj=1300 entry=%d stage=%u clk=%u/%u spi=%x id=%x read=%x upload=%x fw=%x frames=%u bad=%u contacts=%u",
+         dbyEntry,(unsigned)gState.stage,gClkOk,gSeRcgOk,gStage3Rc,gStage4Rc,gStage5Rc,gUploadRc,gFwState,gTouchFrames,gTouchReadFails,gTouchLiveCount);
+ }
+--- a/package/LegacyDisplayProbe.cpp
++++ b/package/LegacyDisplayProbe.cpp
+@@ -474,7 +474,9 @@
+ // Single hardware ring. Only count the latest observed fence once, no interpolation.
+ struct Dby24Fence {uint64_t start;uint32_t seq;};
+ static Dby24Fence dby24_fences[256];
++static unsigned frame39;
+ void dby24_submit(uint32_t seq){
++    __atomic_add_fetch(&frame39,1u,__ATOMIC_RELEASE);
+     auto &e=dby24_fences[seq%256];
+     uint64_t now=probeNowUs();u31event('S',seq,now);
+     __atomic_store_n(&e.start,now,__ATOMIC_RELAXED);
+@@ -1005,18 +1007,61 @@
+     }
+     if(!r.request[d] || !r.ceiling[d] || r.request[d]>r.ceiling[d])r.flags|=1u<<(11+d);
+ }
++extern "C" int dby38_sample(unsigned update,int *gpu);
++static uint64_t gpuHealth39;
++// This file is inserted at the legacy display probe, already inside extern "C".
++extern "C++" {
++#include "DbyPerf39.h"
++struct DbyHardware39 {
++    unsigned read(unsigned d,unsigned offset){
++        if(d>=3 || (offset!=0x320 && (offset<0x100 || offset>=0x1a0 || (offset&3))))__builtin_trap();
++        return dby34_read(power38[d],offset);
++    }
++    void write(unsigned d,unsigned offset,unsigned row){
++        if(d>=3 || offset!=0x320 || row>=40)__builtin_trap();
++        *reinterpret_cast<volatile uint32_t *>(power38[d]->getVirtualAddress()+offset)=row;
++        __asm__ volatile("dsb sy" ::: "memory");
++    }
++};
++}
++static DbyBoost39 boost39,visible39;
++static unsigned worker39,trdy39[2],badTrdy39[2],valid39[2];
++static void dby39Worker(void *,wait_result_t){
++    DbyHardware39 hw;
++    thread_set_thread_name(current_thread(),"dby_perf");
++    __atomic_store_n(&worker39,1u,__ATOMIC_RELEASE);
++    for(;;){
++        int gpu;
++        (void)dby38_sample(1,&gpu);
++        boost39.step(hw,perf38,__atomic_load_n(&dby38_contacts,__ATOMIC_ACQUIRE),
++                     __atomic_load_n(&frame39,__ATOMIC_ACQUIRE),probeNowUs());
++        IOSleep(32);
++    }
++}
++
+ static void dby38ReadSensors(Perf38 &r){
+     r.gpuMc=r.cpuMc=-40001;r.mask0=r.mask1=0;
+     for(unsigned b=0;b<2;++b){
+         auto *m=power38[b+3];
+         if(!m)continue;
+         const unsigned ready=dby34_read(m,0xe4);
+-        if(ready==~0u || !(ready&1u)){r.flags|=1u<<(14+b);continue;}
++        if(ready==~0u){
++            __atomic_fetch_add(&badTrdy39[b],1u,__ATOMIC_RELAXED);
++            r.flags|=1u<<(14+b);continue;
++        }
++        // v2.4 conversion readiness can pulse low with individual STATUS.VALID
++        // still set. Keep the transport observation, require each VALID bit.
++        if(!(ready&1u))__atomic_fetch_add(&trdy39[b],1u,__ATOMIC_RELAXED);
+         // Phandles 0x1a:1..14 CPU and clusters, 0x1a:15 / 0x1b:8 GPU.
+         for(unsigned j=b?8u:1u;j<=(b?8u:15u);++j){
+-            const unsigned raw=dby34_read(m,0xa0+4*j);
+             int temp;
+-            if(!dby38Temperature(raw,temp))continue;
++            bool ok=false;
++            for(unsigned k=0;k<3;++k){
++                unsigned raw=dby34_read(m,0xa0+4*j);
++                if(dby38Temperature(raw,temp)){ok=true;break;}
++                if(raw==~0u || (raw&(1u<<21)))break;
++            }
++            if(!ok){__atomic_fetch_add(&valid39[b],1u,__ATOMIC_RELAXED);continue;}
+             (b?r.mask1:r.mask0)|=1u<<j;
+             int &highest=(b || j==15)?r.gpuMc:r.cpuMc;
+             if(temp>highest)highest=temp;
+@@ -1026,8 +1071,8 @@
+     if(!(r.mask0&0x8000) || !(r.mask1&0x100))r.flags|=1u<<17;
+     r.valid=(r.flags&(1u<<17))==0;
+ }
+-// One writer: startup, then the GPU worker. Readers reject overlapping samples.
+-extern "C" int dby38_sample(unsigned update,int *gpu);
++// Only startup then the independent governor write the sample. GPU reads
++// temperature and age together in a single atomic word, never a stale tier.
+ extern "C" __attribute__((noinline)) int dby38_sample(unsigned update,int *gpu){
+     if(update){
+         Perf38 &r=perf38;
+@@ -1040,16 +1085,19 @@
+         if(r.flags){++r.errors;if(!r.first)r.first=r.flags;}
+         ++r.samples;
+         perfTime38=probeNowUs();
++        const uint64_t pack=(perfTime38<<20)|(uint64_t(r.valid)<<19)|uint64_t(r.gpuMc+40001);
++        __atomic_store_n(&gpuHealth39,pack,__ATOMIC_RELEASE);
+         if(!__atomic_exchange_n(&publishGuard38,1u,__ATOMIC_ACQUIRE)){
+-            published38=r;
++            published38=r;visible39=boost39;
+             publishedTime38=perfTime38;
+             __atomic_store_n(&publishGuard38,0u,__ATOMIC_RELEASE);
+         }else __atomic_fetch_add(&missed38,1u,__ATOMIC_RELAXED);
+     }
+-    const uint64_t elapsed=probeNowUs()-perfTime38;
+-    if(elapsed>500000u)return -2;
+-    if(perf38.gpuMc>= -40000)*gpu=perf38.gpuMc;
+-    if(!perf38.valid)return -1;
++    const uint64_t sample=__atomic_load_n(&gpuHealth39,__ATOMIC_ACQUIRE);
++    const uint64_t elapsed=(probeNowUs()-(sample>>20))&((1ull<<44)-1);
++    if(!sample || elapsed>250000u)return -2;
++    if(sample&0x7ffffu)*gpu=int(sample&0x7ffffu)-40001;
++    if(!(sample&(1u<<19)))return -1;
+     return 1;
+ }
+ extern "C" __attribute__((noinline)) void sheng_cpufreq_probe(void){
+@@ -1063,28 +1111,43 @@
+     }
+     int gpu;
+     (void)dby38_sample(1,&gpu);
++    thread_t w=THREAD_NULL;
++    kern_return_t status=kernel_thread_start(dby39Worker,nullptr,&w);
++    if(status==KERN_SUCCESS)thread_deallocate(w);
++    else __atomic_store_n(&worker39,0x80000000u|unsigned(status),__ATOMIC_RELEASE);
+ }
+ extern "C" void dby38_perf_status(char *,unsigned,unsigned);
+ extern "C" void dby38_perf_status(char *out,unsigned cap,unsigned part){
+     if(__atomic_exchange_n(&publishGuard38,1u,__ATOMIC_ACQUIRE)){
+-        snprintf(out,cap,"DBY-U38 POWER: busy=1 part=%u",part);
++        snprintf(out,cap,"DBY-U39 POWER: busy=1 part=%u",part);
+         return;
+     }
+     const Perf38 r=published38;
++    const DbyBoost39 gov=visible39;
+     const uint64_t time=publishedTime38;
+     __atomic_store_n(&publishGuard38,0u,__ATOMIC_RELEASE);
+     const uint64_t age=probeNowUs()-time;
+     if(part==0){
+-        snprintf(out,cap,"DBY-U38 CPUS: online=%u total=%u n=%u miss=%u ageMs=%llu flags=%x errors=%u first=%x kHz=%u/%u/%u",
++        snprintf(out,cap,"DBY-U39 CPUS: online=%u total=%u n=%u miss=%u ageMs=%llu flags=%x errors=%u first=%x kHz=%u/%u/%u",
+             r.online,r.total,r.samples,__atomic_load_n(&missed38,__ATOMIC_RELAXED),(unsigned long long)(age/1000),r.flags,r.errors,r.first,r.state[0],r.state[1],r.state[2]);
+     }else if(part==1){
+-        snprintf(out,cap,"DBY-U38 EPSS: lvl=%u/%u/%u req=%u/%u/%u max=%u/%u/%u en=%u%u%u split=%u%u%u",
++        snprintf(out,cap,"DBY-U39 EPSS: lvl=%u/%u/%u req=%u/%u/%u max=%u/%u/%u en=%u%u%u split=%u%u%u",
+             r.level[0],r.level[1],r.level[2],r.request[0],r.request[1],r.request[2],r.ceiling[0],r.ceiling[1],r.ceiling[2],
+             r.en[0],r.en[1],r.en[2],r.perCore[0],r.perCore[1],r.perCore[2]);
++    }else if(part==3){
++        snprintf(out,cap,"DBY-U39 BOOST: work=%x state=%u on=%u goal=%u/%u/%u last=%u/%u/%u moves=%u/%u/%u n=%u down=%u",
++            __atomic_load_n(&worker39,__ATOMIC_ACQUIRE),gov.state,gov.active,gov.top[0],gov.top[1],gov.top[2],
++            gov.current[0],gov.current[1],gov.current[2],gov.changes[0],gov.changes[1],gov.changes[2],gov.demand,gov.restores);
++    }else if(part==4){
++        snprintf(out,cap,"DBY-U39 LIMIT: reason=%x errors=%u first=%x stop=%u hot=%u tripped=%u invalid=%u slow=%u low=%u/%u lost=%u/%u bad=%u/%u",
++            gov.flags,gov.errors,gov.first,gov.blocked,gov.hot,gov.thermal,gov.sensorFail,gov.limited,
++            __atomic_load_n(trdy39,__ATOMIC_RELAXED),__atomic_load_n(trdy39+1,__ATOMIC_RELAXED),
++            __atomic_load_n(valid39,__ATOMIC_RELAXED),__atomic_load_n(valid39+1,__ATOMIC_RELAXED),
++            __atomic_load_n(badTrdy39,__ATOMIC_RELAXED),__atomic_load_n(badTrdy39+1,__ATOMIC_RELAXED));
+     }else{
+         unsigned g[10];for(unsigned i=0;i<10;++i)g[i]=__atomic_load_n(dby38_gpu+i,__ATOMIC_ACQUIRE);
+-        snprintf(out,cap,"DBY-U38 TEMP: valid=%u cpuMc=%d gpuMc=%d mask=%x/%x dcvs=%u lv=%u load=%u changes=%u err=%u first=%x safe=%u why=%u contact=%u",
+-            unsigned(r.valid && age<=500000u),r.cpuMc,r.gpuMc,r.mask0,r.mask1,g[0],g[1],g[2],g[3],g[4],g[5],g[6],g[7],
++        snprintf(out,cap,"DBY-U39 TEMP: valid=%u cpuMc=%d gpuMc=%d mask=%x/%x dcvs=%u lv=%u load=%u changes=%u err=%u first=%x safe=%u why=%u contact=%u",
++            unsigned(r.valid && age<=250000u),r.cpuMc,r.gpuMc,r.mask0,r.mask1,g[0],g[1],g[2],g[3],g[4],g[5],g[6],g[7],
+             __atomic_load_n(&dby38_contacts,__ATOMIC_ACQUIRE));
+     }
+ }
+@@ -1170,7 +1233,7 @@
+     if(n<8){
+         char clean[21]={};
+         for(unsigned i=0;i<20 && name[i];++i)clean[i]=(name[i]>' ' && name[i]<127)?name[i]:'_';
+-        snprintf(dby35_vaLines[n],192,"DBY-U38 VA: n=%u us=%llu pid=%u slot=%u size=%llu used=%llu peak=%llu cap=%llu why=%u name=%s",
++        snprintf(dby35_vaLines[n],192,"DBY-U39 VA: n=%u us=%llu pid=%u slot=%u size=%llu used=%llu peak=%llu cap=%llu why=%u name=%s",
+             n+1,(unsigned long long)probeNowUs(),pid,slot,(unsigned long long)bytes,
+             (unsigned long long)used,(unsigned long long)peak,(unsigned long long)capacity,cause,clean);
+     }
+--- a/package/GpuProbe.cpp
++++ b/package/GpuProbe.cpp
+@@ -1643,8 +1643,7 @@
+     const int boosted = boostTicks > 0;
+     if (boostTicks) --boostTicks;
+     int32_t tempMc = 0;
+-    static unsigned tick38;
+-    const int health=dby38_sample((tick38++ & 7u)==0u,&tempMc);
++    const int health=dby38_sample(0,&tempMc);
+     const unsigned oldTier=gDcvs.thermal_capped;
+     unsigned want = A650GmuDcvsStep(&gDcvs, permille, boosted, tempMc);
+     if(health<0){
+@@ -1810,11 +1809,7 @@
+                 dcvsTick(dcvsBusy, dcvsNs, dcvsSub, dcvsTouch, boostTicks, activeFloor, idleBeats);
+             }
+         } else {
+-            int temp;
+-            for(unsigned i=0;i<10;++i){
+-                (void)dby38_sample(1u,&temp);
+-                IOSleep(200);
+-            }
++            IOSleep(2000); // TSENS polling now belongs to the independent CPU governor.
+         }
+     }
+ }
+--- a/package/BootProgressMinimal.c
++++ b/package/BootProgressMinimal.c
+@@ -206,22 +206,22 @@
+ static void dby_io_print(void) {
+   char buf[232];
+   if(__atomic_exchange_n(&dby_event_lock,1,__ATOMIC_ACQUIRE))return;
+-  snprintf(buf,sizeof buf,"DBY-U38 PATH: %s %s %s %s %s %s",dby_hist[0],dby_hist[1],dby_hist[2],dby_hist[3],dby_hist[4],dby_hist[5]);
++  snprintf(buf,sizeof buf,"DBY-U39 PATH: %s %s %s %s %s %s",dby_hist[0],dby_hist[1],dby_hist[2],dby_hist[3],dby_hist[4],dby_hist[5]);
+   __atomic_store_n(&dby_event_lock,0,__ATOMIC_RELEASE);
+   DBY_DIAG_EMIT(buf);
+   if(__atomic_exchange_n(&dby_event_lock,1,__ATOMIC_ACQUIRE))return;
+-  snprintf(buf,sizeof buf,"DBY-U38 CALL: in=%u out=%u last=%.39s/%u/%x fail=%u/%.39s/%u/%x",
++  snprintf(buf,sizeof buf,"DBY-U39 CALL: in=%u out=%u last=%.39s/%u/%x fail=%u/%.39s/%u/%x",
+     dby_events[7],dby_events[8],dby_labels[7],dby_status[7],dby_status[8],
+     dby_events[9],dby_labels[9],dby_status[9],dby_status[10]);
+   __atomic_store_n(&dby_event_lock,0,__ATOMIC_RELEASE);
+   DBY_DIAG_EMIT(buf);
+   if(__atomic_exchange_n(&dby_event_lock,1,__ATOMIC_ACQUIRE))return;
+-  snprintf(buf,sizeof buf,"DBY-U38 FIND: list=%u/%.39s one=%u/%.39s/%x miss=%.39s note=%u/%.39s",
++  snprintf(buf,sizeof buf,"DBY-U39 FIND: list=%u/%.39s one=%u/%.39s/%x miss=%.39s note=%u/%.39s",
+      dby_events[0],dby_labels[0],dby_events[1],dby_labels[1],dby_status[1],dby_labels[11],dby_events[2],dby_labels[2]);
+   __atomic_store_n(&dby_event_lock,0,__ATOMIC_RELEASE);
+   DBY_DIAG_EMIT(buf);
+   if(__atomic_exchange_n(&dby_event_lock,1,__ATOMIC_ACQUIRE))return;
+-  snprintf(buf,sizeof buf,"DBY-U38 WAIT: sec=%u busy=%u quiet=%u/%u/%.39s/%u/%x open=%u/%u/%.39s/%x/%x",
++  snprintf(buf,sizeof buf,"DBY-U39 WAIT: sec=%u busy=%u quiet=%u/%u/%.39s/%u/%x open=%u/%u/%.39s/%x/%x",
+     dby_time_s,dby_busy,dby_events[3],dby_events[4],dby_labels[3],dby_status[3],dby_status[4],
+     dby_events[5],dby_events[6],dby_labels[5],dby_status[5],dby_status[6]);
+   __atomic_store_n(&dby_event_lock,0,__ATOMIC_RELEASE);
+@@ -368,11 +368,11 @@
+   }
+   char line[256];
+   if (dby_ws_crash_bt[0] != '\0') {
+-    snprintf(line, sizeof(line), "DBY-U38 WSB: %s", dby_ws_crash_bt);
++    snprintf(line, sizeof(line), "DBY-U39 WSB: %s", dby_ws_crash_bt);
+     DBY_DIAG_EMIT(line);
+   }
+   if (dby_ws_crash_msg[0] != '\0') {
+-    snprintf(line, sizeof(line), "DBY-U38 WSM: %s", dby_ws_crash_msg);
++    snprintf(line, sizeof(line), "DBY-U39 WSM: %s", dby_ws_crash_msg);
+     DBY_DIAG_EMIT(line);
+   }
+ }
+@@ -409,20 +409,20 @@
+   unsigned aks_o = &native_aks_opens ? (unsigned)native_aks_opens : 0u;
+   unsigned aks_c = &native_aks_calls ? (unsigned)native_aks_calls : 0u;
+   snprintf(line, sizeof(line),
+-           "DBY-U38 STAT: disp=%u/%d/%u/%u ds=%u/%u/%u/%u aes=%d eth=%d swpac=%llu/%llu/%u aks=%u/%u",
++           "DBY-U39 STAT: disp=%u/%d/%u/%u ds=%u/%u/%u/%u aes=%d eth=%d swpac=%llu/%llu/%u aks=%u/%u",
+            disp_stage, disp_start, disp_xfer, disp_frm,
+            ds_sf, ds_dt, ds_pm, ds_pmst,
+            aes_st, eth_st, sw_el0, sw_pat, sw_fcs, aks_o, aks_c);
+   snprintf(ws_line, sizeof(ws_line),
+-           "DBY-U38 WS: ws=%u/%u/%d/%d/%u lw=%u/%u/%d/%d cli=%u/%d/%x swp=%u/%u/%u/%u vs=%llu/%llu ad=%d/%d",
++           "DBY-U39 WS: ws=%u/%u/%d/%d/%u lw=%u/%u/%d/%d cli=%u/%d/%x swp=%u/%u/%u/%u vs=%llu/%llu ad=%d/%d",
+            dby_ws_track.exec_cnt, dby_ws_track.exit_cnt, dby_ws_track.last_sig, dby_ws_track.last_rc, dby_ws_track.last_ns,
+            dby_lw_track.exec_cnt, dby_lw_track.exit_cnt, dby_lw_track.last_sig, dby_lw_track.last_rc,
+            cli_c, cli_p, cli_s, swp_v, swp_a, swp_r, swp_rsn, vs_s, vs_a, ad_att, ad_kx);
+ #else
+   snprintf(line, sizeof(line),
+-           "DBY-U38 STAT: disp=0/-1/0/0 ds=0/0/0/0 aes=0 eth=0 swpac=0/0/0 aks=0/0");
++           "DBY-U39 STAT: disp=0/-1/0/0 ds=0/0/0/0 aes=0 eth=0 swpac=0/0/0 aks=0/0");
+   snprintf(ws_line, sizeof(ws_line),
+-           "DBY-U38 WS: ws=%u/%u/%d/%d/%u lw=%u/%u/%d/%d cli=0/0/ffffffff swp=0/0/0/0 vs=0/0 ad=-1/-1",
++           "DBY-U39 WS: ws=%u/%u/%d/%d/%u lw=%u/%u/%d/%d cli=0/0/ffffffff swp=0/0/0/0 vs=0/0 ad=-1/-1",
+            dby_ws_track.exec_cnt, dby_ws_track.exit_cnt, dby_ws_track.last_sig, dby_ws_track.last_rc, dby_ws_track.last_ns,
+            dby_lw_track.exec_cnt, dby_lw_track.exit_cnt, dby_lw_track.last_sig, dby_lw_track.last_rc);
+ #endif
+@@ -441,7 +441,7 @@
+     uint32_t p8 = (&native_gpu_publish) ? native_gpu_publish[8] : 0u;
+     uint32_t p9 = (&native_gpu_publish) ? native_gpu_publish[9] : 0u;
+     snprintf(gpu_line, sizeof(gpu_line),
+-             "DBY-U38 GPU: ok=%u st=%u zap=%d/%d/%d/%d/%d pub=%u/%u/%u",
++             "DBY-U39 GPU: ok=%u st=%u zap=%d/%d/%d/%d/%d pub=%u/%u/%u",
+              dby_gpu_stage, gst, z0, z1, z3, z5, z14, p0, p8, p9);
+     DBY_DIAG_EMIT(gpu_line);
+     extern volatile int native_gpu_addon_files;
+@@ -453,7 +453,7 @@
+     extern volatile int native_gpu_addon_status;
+     extern volatile int native_gpu_bundle_system_view;
+     extern volatile int native_gpu_bundle_protect_error;
+-    snprintf(gpu_line, sizeof(gpu_line), "DBY-U38 METAL: files=%d/%d/%d/%d err=%d stage=%d/%d view=%d protectErr=%d",
++    snprintf(gpu_line, sizeof(gpu_line), "DBY-U39 METAL: files=%d/%d/%d/%d err=%d stage=%d/%d view=%d protectErr=%d",
+              native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status, native_gpu_bundle_system_view, native_gpu_bundle_protect_error);
+     DBY_DIAG_EMIT(gpu_line);
+ 
+@@ -470,14 +470,14 @@
+       }
+     }
+     snprintf(gpu_line,sizeof gpu_line,
+-      "DBY-U38 PROC: wsPid=%d sigOK=%u deny=%u exit=%u/%d lwPid=%d fb=%.19s/%d/%x",
++      "DBY-U39 PROC: wsPid=%d sigOK=%u deny=%u exit=%u/%d lwPid=%d fb=%.19s/%d/%x",
+       __atomic_load_n(&dby_ws_pid,__ATOMIC_RELAXED),__atomic_load_n(&dby_ws_ok,__ATOMIC_RELAXED),
+       __atomic_load_n(&dby_ws_rejected,__ATOMIC_RELAXED),__atomic_load_n(&dby_ws_ends,__ATOMIC_RELAXED),
+       __atomic_load_n(&dby_ws_exit_pid,__ATOMIC_RELAXED),__atomic_load_n(&dby_lw_pid,__ATOMIC_RELAXED),
+       dby_fb_owner,cli_p,native_legacy_client_type);
+     DBY_DIAG_EMIT(gpu_line);
+     snprintf(gpu_line,sizeof gpu_line,
+-      "DBY-U38 AGX: wsRead=%u wsOpen=%u/%u/%u/%x allRead=%u last=%.16s init=%.16s marks=%u",
++      "DBY-U39 AGX: wsRead=%u wsOpen=%u/%u/%u/%x allRead=%u last=%.16s init=%.16s marks=%u",
+       reads,opens,refused,closed,why,dm->name_reads,dm->name_reader,dm->starter[0],dm->marks_total);
+     DBY_DIAG_EMIT(gpu_line);
+     unsigned requests=0,errors=0;
+@@ -485,7 +485,7 @@
+       requests+=native_adreno_method_stats[i][0]; errors+=native_adreno_method_stats[i][1];
+     }
+     snprintf(gpu_line,sizeof gpu_line,
+-      "DBY-U38 DRAW: api=%u/%u/%x import=%u/%u submit=%u/%u ring=%u/%u timeout=%u poison=%u",
++      "DBY-U39 DRAW: api=%u/%u/%x import=%u/%u submit=%u/%u ring=%u/%u timeout=%u poison=%u",
+       dm->calls,dm->last_selector,dm->last_status,native_adreno_method_stats[16][0],native_adreno_method_stats[16][1],
+       requests,errors,dby_gpu_live[0],dby_gpu_live[1],dby_gpu_live[2],dby_gpu_live[3]);
+     DBY_DIAG_EMIT(gpu_line);
+@@ -500,27 +500,27 @@
+     if(dby_peers[0])DBY_DIAG_EMIT(dby_peers);
+     for(unsigned j=0;j<6;j+=3){
+       unsigned *v=r+14+j*3;
+-      snprintf(gpu_line,sizeof(gpu_line),"DBY-U38 IPC%u: %u/%u/%d %u/%u/%d %u/%u/%d",
++      snprintf(gpu_line,sizeof(gpu_line),"DBY-U39 IPC%u: %u/%u/%d %u/%u/%d %u/%u/%d",
+         j,v[0],v[1],(int)v[2],v[3],v[4],(int)v[5],v[6],v[7],(int)v[8]);
+       DBY_DIAG_EMIT(gpu_line);
+     }
+-    snprintf(gpu_line,sizeof(gpu_line),"DBY-U38 TASK: sec=%u pid=%u rc=%u n=%u first=%x/%u/%u run=%u wait=%u port=%u sem=%u park=%u cs=%u",
++    snprintf(gpu_line,sizeof(gpu_line),"DBY-U39 TASK: sec=%u pid=%u rc=%u n=%u first=%x/%u/%u run=%u wait=%u port=%u sem=%u park=%u cs=%u",
+       r[12],r[13],r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9],r[10]);
+     DBY_DIAG_EMIT(gpu_line);
+-    snprintf(gpu_line,sizeof(gpu_line),"DBY-U38 SVC: clkPid=%d time=%u/%u hid=%u surf=%u accel=%u/%u disp=%u/%u/%u err=%x type5=%u/%u/%u",
++    snprintf(gpu_line,sizeof(gpu_line),"DBY-U39 SVC: clkPid=%d time=%u/%u hid=%u surf=%u accel=%u/%u disp=%u/%u/%u err=%x type5=%u/%u/%u",
+       __atomic_load_n(&dby_clk_pid,__ATOMIC_RELAXED),m&1,(m>>1)&1,(m>>2)&1,(m>>3)&1,(m>>4)&1,(m>>5)&1,(m>>6)&1,(m>>7)&1,(m>>8)&1,m>>16,
+       (dby_nt_ok>>5)&1,(dby_nt_bad>>5)&1,(dby_tick[12]>>5)&1);
+     DBY_DIAG_EMIT(gpu_line);
+-    snprintf(gpu_line,sizeof(gpu_line),"DBY-U38 NOTE: n=%u last=%u ok=%x bad=%x other=%u now=%x seen=%x failed=%u/%u/%u/%u/%u/%u",
++    snprintf(gpu_line,sizeof(gpu_line),"DBY-U39 NOTE: n=%u last=%u ok=%x bad=%x other=%u now=%x seen=%x failed=%u/%u/%u/%u/%u/%u",
+       dby_nt_calls,dby_nt_last,dby_nt_ok,dby_nt_bad,dby_nt_other,dby_tick[11],dby_tick[12],
+       dby_fails[0],dby_fails[1],dby_fails[2],dby_fails[3],dby_fails[4],dby_fails[5]);
+     DBY_DIAG_EMIT(gpu_line);
+-    snprintf(gpu_line,sizeof(gpu_line),"DBY-U38 TICK: start=%u hz=%u poll=%u found=%u err=%u try=%u arm=%u send=%u idle=%u",
++    snprintf(gpu_line,sizeof(gpu_line),"DBY-U39 TICK: start=%u hz=%u poll=%u found=%u err=%u try=%u arm=%u send=%u idle=%u",
+         dby_tick[4],dby_tick[10],dby_tick[6],dby_tick[7],dby_tick[8],dby_tick[9],dby_tick[0],dby_tick[1],dby_tick[2]);
+     DBY_DIAG_EMIT(gpu_line);
+     dby_io_print();
+     if(dm->report[0] || dm->report2[0]){
+-      snprintf(gpu_line,sizeof gpu_line,"DBY-U38 TU: %.63s | %.63s",dm->report,dm->report2);
++      snprintf(gpu_line,sizeof gpu_line,"DBY-U39 TU: %.63s | %.63s",dm->report,dm->report2);
+       DBY_DIAG_EMIT(gpu_line);
+     }
+   }
+@@ -542,8 +542,8 @@
+   extern void dby38_touch_status(char *,unsigned);
+   dby38_touch_status(line,cap);DBY_DIAG_EMIT(line);
+   extern void dby38_perf_status(char *,unsigned,unsigned);
+-  for(unsigned pi=0;pi<3;++pi){dby38_perf_status(line,cap,pi);DBY_DIAG_EMIT(line);}
+-  snprintf(line,cap,"DBY-U38 HID: stage=%u load=%x match=%x provider=%u size=%u meta=%x start=%x cb=%u finger=%u pressed=%u released=%u fail=%u last=%x",
++  for(unsigned pi=0;pi<5;++pi){dby38_perf_status(line,cap,pi);DBY_DIAG_EMIT(line);}
++  snprintf(line,cap,"DBY-U39 HID: stage=%u load=%x match=%x provider=%u size=%u meta=%x start=%x cb=%u finger=%u pressed=%u released=%u fail=%u last=%x",
+      native_hid_stage,native_hid_load_status,native_hid_matching_load_status,native_hid_provider_used,native_hid_class_sizes[4],native_hid_input_meta_status,native_hid_input_results[2],
+      dbyPointerStats[0],dbyPointerStats[1],dbyPointerStats[2],dbyPointerStats[3],dbyPointerStats[4],native_hid_input_results[6]);
+   DBY_DIAG_EMIT(line);
+@@ -551,7 +551,7 @@
+ static void dby_emit_post_gpu_report(unsigned sec)
+ {
+   char line[192];
+-  snprintf(line, sizeof(line), "=== DBY-U38 POST-GPU REPORT sec=%u ===", sec);
++  snprintf(line, sizeof(line), "=== DBY-U39 POST-GPU REPORT sec=%u ===", sec);
+   DBY_DIAG_EMIT(line);
+ #ifndef DBY_BOOT_DIAG_HOST_TEST
+   if(dby_usb_state[0]) DBY_DIAG_EMIT(dby_usb_state);
+@@ -563,55 +563,55 @@
+   extern unsigned dby32_stats[6];
+   unsigned rot32[6];
+   for(unsigned k=0;k<6;k++)rot32[k]=__atomic_load_n(dby32_stats+k,__ATOMIC_RELAXED);
+-  snprintf(line,sizeof line,"DBY-U38 ROTGPU: wait=%u legacy=%u offered=%u ok=%u fail=%u shotErr=%u",rot32[0],rot32[1],rot32[2],rot32[3],rot32[4],rot32[5]);
++  snprintf(line,sizeof line,"DBY-U39 ROTGPU: wait=%u legacy=%u offered=%u ok=%u fail=%u shotErr=%u",rot32[0],rot32[1],rot32[2],rot32[3],rot32[4],rot32[5]);
+   DBY_DIAG_EMIT(line);
+   extern unsigned dby34_flip[16];
+   unsigned v34[16];
+   for(unsigned i=0;i<16;++i)v34[i]=__atomic_load_n(dby34_flip+i,__ATOMIC_ACQUIRE);
+-  snprintf(line,sizeof line,"DBY-U38 FLIP: init=%u pair=%u skip=%u why=%u sent=%u latch=%u retire=%u front=%u err=%u first=%u last=%u",
++  snprintf(line,sizeof line,"DBY-U39 FLIP: init=%u pair=%u skip=%u why=%u sent=%u latch=%u retire=%u front=%u err=%u first=%u last=%u",
+       v34[0],v34[1],v34[2],v34[3],v34[4],v34[5],v34[6],v34[7],v34[8],v34[9],v34[13]);
+   DBY_DIAG_EMIT(line);
+-  snprintf(line,sizeof line,"DBY-U38 CB4: ctl=%x fsr=%x geom=%u us=%u bad=%u",v34[10],v34[11],v34[12],v34[14],v34[15]);
++  snprintf(line,sizeof line,"DBY-U39 CB4: ctl=%x fsr=%x geom=%u us=%u bad=%u",v34[10],v34[11],v34[12],v34[14],v34[15]);
+   DBY_DIAG_EMIT(line);
+   extern unsigned dby35_guard[9],dby35_vaCount;
+   extern uint64_t dby35_trace[17];
+   extern char dby35_vaLines[8][192];
+   unsigned guard[9];
+   for(unsigned i=0;i<9;i++)guard[i]=__atomic_load_n(dby35_guard+i,__ATOMIC_ACQUIRE);
+-  snprintf(line,sizeof line,"DBY-U38 HOLD: owned=%u stop=%u why=%u gpu=%u exit=%u cpu=%u first=%u deny=%u close=%u",
++  snprintf(line,sizeof line,"DBY-U39 HOLD: owned=%u stop=%u why=%u gpu=%u exit=%u cpu=%u first=%u deny=%u close=%u",
+       guard[0],guard[1],guard[2],guard[3],guard[4],guard[5],guard[6],guard[7],guard[8]);
+   DBY_DIAG_EMIT(line);
+   unsigned long long dt[17];
+   for(unsigned i=0;i<17;i++)dt[i]=__atomic_load_n(dby35_trace+i,__ATOMIC_ACQUIRE);
+   if((dt[0]&1) || dt[0]!=__atomic_load_n(dby35_trace,__ATOMIC_ACQUIRE)){
+-      snprintf(line,sizeof line,"DBY-U38 PHASE: busy=1");
++      snprintf(line,sizeof line,"DBY-U39 PHASE: busy=1");
+       DBY_DIAG_EMIT(line);
+   }else{
+-      snprintf(line,sizeof line,"DBY-U38 PHASE: q=%llu gpu=%llu send=%llu clear=%llu i1=%llu i2=%llu addr=%llu free=%llu next=%llu",
++      snprintf(line,sizeof line,"DBY-U39 PHASE: q=%llu gpu=%llu send=%llu clear=%llu i1=%llu i2=%llu addr=%llu free=%llu next=%llu",
+           dt[1],dt[2],dt[3],dt[4],dt[5],dt[6],dt[7],dt[8],dt[9]);
+       DBY_DIAG_EMIT(line);
+-      snprintf(line,sizeof line,"DBY-U38 SUM: q=%llu prep=%llu clear=%llu i1=%llu i2=%llu addr=%llu free=%llu gap=%llu",
++      snprintf(line,sizeof line,"DBY-U39 SUM: q=%llu prep=%llu clear=%llu i1=%llu i2=%llu addr=%llu free=%llu gap=%llu",
+           dt[1],dt[10],dt[11],dt[12],dt[13],dt[14],dt[15],dt[16]);
+       DBY_DIAG_EMIT(line);
+   }
+   unsigned count35=__atomic_load_n(&dby35_vaCount,__ATOMIC_ACQUIRE);
+   for(unsigned i=0;i<count35 && i<8;i++)DBY_DIAG_EMIT(dby35_vaLines[i]);
+   if(count35>8){
+-      snprintf(line,sizeof line,"DBY-U38 VADROP: n=%u",count35-8);
++      snprintf(line,sizeof line,"DBY-U39 VADROP: n=%u",count35-8);
+       DBY_DIAG_EMIT(line);
+   }
+   extern unsigned dby34_route[80],dby34_fast,dby34_idle;
+   extern volatile uint64_t native_legacy_gop_physical;
+   unsigned *r34=dby34_route;
+   unsigned state34=__atomic_load_n(r34,__ATOMIC_ACQUIRE);
+-  snprintf(line,sizeof line,"DBY-U38 POLL: fast=%u idle=%u route=%u gop=%llx",
++  snprintf(line,sizeof line,"DBY-U39 POLL: fast=%u idle=%u route=%u gop=%llx",
+       __atomic_load_n(&dby34_fast,__ATOMIC_RELAXED),__atomic_load_n(&dby34_idle,__ATOMIC_RELAXED),
+       state34,(unsigned long long)native_legacy_gop_physical);
+   DBY_DIAG_EMIT(line);
+   if(state34){
+     for(unsigned k=0;k<80;k+=8){
+       unsigned *v=r34+k;
+-      snprintf(line,sizeof line,"DBY-U38 DPU: offset=%u %x %x %x %x %x %x %x %x",k,v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7]);
++      snprintf(line,sizeof line,"DBY-U39 DPU: offset=%u %x %x %x %x %x %x %x %x",k,v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7]);
+       DBY_DIAG_EMIT(line);
+     }
+   }
+@@ -619,18 +619,18 @@
+   extern uint64_t dby37_pixels[10];
+   unsigned long long px[10];
+   for(unsigned i=0;i<10;++i)px[i]=__atomic_load_n(dby37_pixels+i,__ATOMIC_ACQUIRE);
+-  snprintf(line,sizeof line,"DBY-U38 PIX: n=%llu same=%llu bad=%llu unstable=%llu",px[0],px[1],px[2],px[3]);
+-  DBY_DIAG_EMIT(line);
+-  snprintf(line,sizeof line,"DBY-U38 PAGE: err=%llu first=%llu a=%llu b=%llu seq=%llu invalid=%llu",
++  snprintf(line,sizeof line,"DBY-U39 PIX: n=%llu same=%llu bad=%llu unstable=%llu",px[0],px[1],px[2],px[3]);
++  DBY_DIAG_EMIT(line);
++  snprintf(line,sizeof line,"DBY-U39 PAGE: err=%llu first=%llu a=%llu b=%llu seq=%llu invalid=%llu",
+       px[4],px[5],px[6],px[7],px[8],px[9]);
+   DBY_DIAG_EMIT(line);
+   uint64_t sample33[9];
+   for(unsigned k=0;k<9;k++)sample33[k]=__atomic_load_n(dby33_stage+k,__ATOMIC_ACQUIRE);
+   __atomic_thread_fence(__ATOMIC_ACQUIRE);
+   if((sample33[0]&1) || sample33[0]!=__atomic_load_n(dby33_stage,__ATOMIC_ACQUIRE))
+-    snprintf(line,sizeof line,"DBY-U38 TILE: busy=1");
++    snprintf(line,sizeof line,"DBY-U39 TILE: busy=1");
+   else
+-    snprintf(line,sizeof line,"DBY-U38 TILE: t=%llu s=%llu p=%llu e=%llu c=%llu w=%llu q=%llu bad=%llu",
++    snprintf(line,sizeof line,"DBY-U39 TILE: t=%llu s=%llu p=%llu e=%llu c=%llu w=%llu q=%llu bad=%llu",
+       (unsigned long long)sample33[1],(unsigned long long)sample33[2],(unsigned long long)sample33[3],
+       (unsigned long long)sample33[4],(unsigned long long)sample33[5],(unsigned long long)sample33[6],
+       (unsigned long long)sample33[7],(unsigned long long)sample33[8]);
+@@ -660,25 +660,25 @@
+   uint64_t dmg[6];unsigned skip[4];
+   for(unsigned i=0;i<6;++i)dmg[i]=__atomic_load_n(dby26_damage+i,__ATOMIC_RELAXED);
+   for(unsigned i=0;i<4;++i)skip[i]=__atomic_load_n(dby26_skip+i,__ATOMIC_RELAXED);
+-  snprintf(line,sizeof line,"DBY-U38 DAMAGE: n=%u writeK=%llu savedK=%llu full=%u noMem=%u first=%u",
++  snprintf(line,sizeof line,"DBY-U39 DAMAGE: n=%u writeK=%llu savedK=%llu full=%u noMem=%u first=%u",
+       (unsigned)dmg[0],(unsigned long long)(dmg[1]>>10),(unsigned long long)(dmg[2]>>10),
+       (unsigned)dmg[3],(unsigned)dmg[4],(unsigned)dmg[5]);
+   DBY_DIAG_EMIT(line);
+-  snprintf(line,sizeof line,"DBY-U38 SKIP: dpu=%u firstDpu=%u gpu=%u firstGpu=%u",skip[0],skip[1],skip[2],skip[3]);
++  snprintf(line,sizeof line,"DBY-U39 SKIP: dpu=%u firstDpu=%u gpu=%u firstGpu=%u",skip[0],skip[1],skip[2],skip[3]);
+   DBY_DIAG_EMIT(line);
+   extern uint64_t dby24_stats[6][4];
+   extern unsigned gr_path[8];
+   extern uint64_t dby28_source[5];
+   uint64_t source28[5];
+   for(unsigned i=0;i<5;i++)source28[i]=__atomic_load_n(dby28_source+i,__ATOMIC_ACQUIRE);
+-  snprintf(line,sizeof line,"DBY-U38 MAP: n=%llu mapUs=%llu flushUs=%llu releaseUs=%llu frameKiB=%llu",
++  snprintf(line,sizeof line,"DBY-U39 MAP: n=%llu mapUs=%llu flushUs=%llu releaseUs=%llu frameKiB=%llu",
+     (unsigned long long)source28[0],(unsigned long long)source28[1],(unsigned long long)source28[2],
+     (unsigned long long)source28[3],(unsigned long long)(source28[4]>>10));
+   DBY_DIAG_EMIT(line);
+   extern uint64_t dby29_views[6];
+   unsigned long long views[6];
+   for(unsigned i=0;i<6;i++)views[i]=__atomic_load_n(dby29_views+i,__ATOMIC_RELAXED);
+-  snprintf(line,sizeof line,"DBY-U38 VIEWS: reuse=%llu new=%llu evict=%llu skip=%llu first=%llu viewKiB=%llu",
++  snprintf(line,sizeof line,"DBY-U39 VIEWS: reuse=%llu new=%llu evict=%llu skip=%llu first=%llu viewKiB=%llu",
+     views[0],views[1],views[2],views[3],views[4],views[5]>>10);
+   DBY_DIAG_EMIT(line);
+   extern uint32_t gr_alloc[12],gr_windows[7];
+@@ -686,7 +686,7 @@
+   unsigned tiers[7],outside=0;
+   for(unsigned i=0;i<7;i++)tiers[i]=__atomic_load_n(gr_windows+i,__ATOMIC_RELAXED);
+   for(unsigned i=0;i<32;i++)outside+=native_adreno_window_overflow[i][0];
+-  snprintf(line,sizeof line,"DBY-U38 WINDOWS: rs=%u c64=%u c32=%u peak=%u mapFail=%u rc=%x sizeMiB=%u outside=%u",
++  snprintf(line,sizeof line,"DBY-U39 WINDOWS: rs=%u c64=%u c32=%u peak=%u mapFail=%u rc=%x sizeMiB=%u outside=%u",
+     tiers[0],tiers[1],tiers[2],tiers[3],tiers[4],tiers[5],tiers[6],outside);
+   DBY_DIAG_EMIT(line);
+   unsigned seq=__atomic_load_n(gr_alloc,__ATOMIC_ACQUIRE);
+@@ -695,7 +695,7 @@
+     for(unsigned j=1;j<12;j++)snap[j]=__atomic_load_n(gr_alloc+j,__ATOMIC_RELAXED);
+     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+     if(seq==__atomic_load_n(gr_alloc,__ATOMIC_RELAXED)){
+-      snprintf(line,sizeof line,"DBY-U38 ALLOC: n=%u cause=%u active=%u freeMiB=%u largestMiB=%u holes=%u pid=%u rs=%u name=%.15s",
++      snprintf(line,sizeof line,"DBY-U39 ALLOC: n=%u cause=%u active=%u freeMiB=%u largestMiB=%u holes=%u pid=%u rs=%u name=%.15s",
+         seq/2,snap[1],snap[2],snap[3],snap[4],snap[5],snap[6],snap[7],(char*)(snap+8));
+       DBY_DIAG_EMIT(line);
+     }
+@@ -703,10 +703,10 @@
+   extern volatile uint32_t native_gop_ready,native_legacy_gpu_fallbacks,native_legacy_gpu_last_status;
+   extern volatile uint64_t native_gop_wait_stats[7],native_gop_gpu_offers,native_gop_gpu_completions,native_gop_gpu_failures,native_gop_gpu_abandoned;
+   unsigned g[8];for(unsigned j=0;j<8;j++)g[j]=__atomic_load_n(gr_path+j,__ATOMIC_RELAXED);
+-  snprintf(line,sizeof line,"DBY-U38 PATH: rot=%u scaled=%u bypass=%u try=%u offline=%u noClient=%u busy=%u invalid=%u",
++  snprintf(line,sizeof line,"DBY-U39 PATH: rot=%u scaled=%u bypass=%u try=%u offline=%u noClient=%u busy=%u invalid=%u",
+       g[0],g[1],g[2],g[3],g[4],g[5],g[6],g[7]);
+   DBY_DIAG_EMIT(line);
+-  snprintf(line,sizeof line,"DBY-U38 GOP: ready=%u waits=%u tout=%u offer=%u ok=%u fail=%u abandon=%u fallback=%u rc=%x",
++  snprintf(line,sizeof line,"DBY-U39 GOP: ready=%u waits=%u tout=%u offer=%u ok=%u fail=%u abandon=%u fallback=%u rc=%x",
+       native_gop_ready,(unsigned)native_gop_wait_stats[0],(unsigned)native_gop_wait_stats[1],(unsigned)native_gop_gpu_offers,
+       (unsigned)native_gop_gpu_completions,(unsigned)native_gop_gpu_failures,(unsigned)native_gop_gpu_abandoned,
+       native_legacy_gpu_fallbacks,native_legacy_gpu_last_status);
+@@ -716,7 +716,7 @@
+   unsigned total=native_adreno_open_log_count;
+   for(unsigned j=0;j<2 && j<total;j++){
+      struct GRRecord *rec=native_adreno_open_log+((total-1-j)&7);
+-     snprintf(line,sizeof line,"DBY-U38 OPEN: n=%u name=%.19s type=%x mac=%x res=%x attach=%x foreign=%u",
++     snprintf(line,sizeof line,"DBY-U39 OPEN: n=%u name=%.19s type=%x mac=%x res=%x attach=%x foreign=%u",
+          total-j,rec->name,rec->type,rec->macf,rec->res,rec->attach,rec->foreign);
+      DBY_DIAG_EMIT(line);
+   }
+@@ -726,22 +726,22 @@
+   extern unsigned dby36_wake[8];
+   unsigned wk36[8];
+   for(unsigned j=0;j<8;j++)wk36[j]=__atomic_load_n(dby36_wake+j,__ATOMIC_RELAXED);
+-  snprintf(line,sizeof line,"DBY-U38 WAKE: irq=%u/%u timer=%u/%u other=%u/%u first=%u noirq=%u",
++  snprintf(line,sizeof line,"DBY-U39 WAKE: irq=%u/%u timer=%u/%u other=%u/%u first=%u noirq=%u",
+            wk36[0],wk36[1],wk36[2],wk36[3],wk36[4],wk36[5],wk36[6],wk36[7]);
+   DBY_DIAG_EMIT(line);
+   unsigned va36[7];
+   for(unsigned j=0;j<7;j++)va36[j]=__atomic_load_n(dby36_alloc+j,__ATOMIC_RELAXED);
+-  snprintf(line,sizeof line,"DBY-U38 SPACE: light=%u down=%u first=%u refused=%u rsMiB=%u peakKiB=%u minMiB=%u",
++  snprintf(line,sizeof line,"DBY-U39 SPACE: light=%u down=%u first=%u refused=%u rsMiB=%u peakKiB=%u minMiB=%u",
+            va36[0],va36[1],va36[2],va36[3],va36[4],va36[5],va36[6]);
+   DBY_DIAG_EMIT(line);
+   for(unsigned r=0;r<3;r++){
+       unsigned long long m[11],q[8];
+       for(unsigned j=0;j<11;j++)m[j]=__atomic_load_n(&dby36_role[r][j],__ATOMIC_RELAXED);
+       for(unsigned j=0;j<8;j++)q[j]=__atomic_load_n(&dby36_q[r][j],__ATOMIC_RELAXED);
+-      snprintf(line,sizeof line,"DBY-U38 SUB: r=%u n=%llu lock=%llu run=%llu bad=%llu first=%llu q=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
++      snprintf(line,sizeof line,"DBY-U39 SUB: r=%u n=%llu lock=%llu run=%llu bad=%llu first=%llu q=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+         r,m[0],m[1],m[2],m[3],m[10],q[0],q[1],q[2],q[3],q[4],q[5],q[6],q[7]);
+       DBY_DIAG_EMIT(line);
+-      snprintf(line,sizeof line,"DBY-U38 FENCE: r=%u n=%llu us=%llu bad=%llu slices=%llu fast=%llu poll=%llu",
++      snprintf(line,sizeof line,"DBY-U39 FENCE: r=%u n=%llu us=%llu bad=%llu slices=%llu fast=%llu poll=%llu",
+         r,m[4],m[5],m[6],m[7],m[8],m[9]);
+       DBY_DIAG_EMIT(line);
+   }
+@@ -752,27 +752,27 @@
+   for(unsigned k=0;k<6;k++){
+     uint64_t *v=dby24_stats[k];
+     unsigned long long n=__atomic_load_n(v,__ATOMIC_ACQUIRE);
+-    snprintf(line,sizeof line,"DBY-U38 PERF: k=%u n=%llu sum=%llu last=%llu max=%llu rot=%u",k,n,
++    snprintf(line,sizeof line,"DBY-U39 PERF: k=%u n=%llu sum=%llu last=%llu max=%llu rot=%u",k,n,
+        (unsigned long long)__atomic_load_n(v+1,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(v+2,__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(v+3,__ATOMIC_RELAXED),__atomic_load_n(&dby_orientation,__ATOMIC_ACQUIRE));
+     DBY_DIAG_EMIT(line);
+   }
+-  snprintf(line,sizeof line,"DBY-U38 WAIT: n=%llu sum=%llu pauses=%llu max=%llu",
++  snprintf(line,sizeof line,"DBY-U39 WAIT: n=%llu sum=%llu pauses=%llu max=%llu",
+     (unsigned long long)native_adreno_wait_outer[0],(unsigned long long)native_adreno_wait_outer[1],
+     (unsigned long long)native_adreno_wait_outer[2],(unsigned long long)native_adreno_wait_outer[3]);
+   DBY_DIAG_EMIT(line);
+   for(unsigned k=0;k<3;k++){
+     unsigned *v=dby24_life[k];
+-    snprintf(line,sizeof line,"DBY-U38 LIFE: name=%s accepted=%u exits=%u pid=%u exitpid=%u",
++    snprintf(line,sizeof line,"DBY-U39 LIFE: name=%s accepted=%u exits=%u pid=%u exitpid=%u",
+         k==0?"WindowServer":k==1?"Finder":"Dock",__atomic_load_n(v,__ATOMIC_RELAXED),
+         __atomic_load_n(v+1,__ATOMIC_RELAXED),__atomic_load_n(v+2,__ATOMIC_RELAXED),__atomic_load_n(v+3,__ATOMIC_RELAXED));
+     DBY_DIAG_EMIT(line);
+   }
+-  snprintf(line,sizeof line,"DBY-U38 SRC: raw=%.19s[%d] turnip=%.19s[%d]",dby24_origin[0],dby24_pid[0],dby24_origin[1],dby24_pid[1]);
++  snprintf(line,sizeof line,"DBY-U39 SRC: raw=%.19s[%d] turnip=%.19s[%d]",dby24_origin[0],dby24_pid[0],dby24_origin[1],dby24_pid[1]);
+   DBY_DIAG_EMIT(line);
+   for(unsigned k=0;k<4;k++){
+     if(!native_adreno_client_text[k].name[0])continue;
+-    snprintf(line,sizeof line,"DBY-U38 CLIENT: %.19s | %.63s",native_adreno_client_text[k].name,native_adreno_client_text[k].text);
++    snprintf(line,sizeof line,"DBY-U39 CLIENT: %.19s | %.63s",native_adreno_client_text[k].name,native_adreno_client_text[k].text);
+     DBY_DIAG_EMIT(line);
+   }
+ #endif
+@@ -784,7 +784,7 @@
+   unsigned long long vs_a = &native_legacy_vsync_arms ? (unsigned long long)native_legacy_vsync_arms : 0ULL;
+ 
+   snprintf(line, sizeof(line),
+-           "DBY-U38 POST: sec=%u ws=%u/%u/%d/%d lw=%u/%u/%d/%d swp=%u/%u/%u/%u vs=%llu/%llu",
++           "DBY-U39 POST: sec=%u ws=%u/%u/%d/%d lw=%u/%u/%d/%d swp=%u/%u/%u/%u vs=%llu/%llu",
+            sec,
+            dby_ws_track.exec_cnt, dby_ws_track.exit_cnt, dby_ws_track.last_sig, dby_ws_track.last_rc,
+            dby_lw_track.exec_cnt, dby_lw_track.exit_cnt, dby_lw_track.last_sig, dby_lw_track.last_rc,
+@@ -792,7 +792,7 @@
+   DBY_DIAG_EMIT(line);
+ 
+   snprintf(line, sizeof(line),
+-           "DBY-U38 DESK: fnd=%u/%u dck=%u/%u wm=%u/%u wp=%u/%u sec=%u/%u ui=%u/%u sa=%u/%u od=%u/%u",
++           "DBY-U39 DESK: fnd=%u/%u dck=%u/%u wm=%u/%u wp=%u/%u sec=%u/%u ui=%u/%u sa=%u/%u od=%u/%u",
+            dby_fnd_track.exec_cnt, dby_fnd_track.exit_cnt,
+            dby_dck_track.exec_cnt, dby_dck_track.exit_cnt,
+            dby_wm_track.exec_cnt, dby_wm_track.exit_cnt,
+@@ -805,14 +805,14 @@
+ 
+   if (&native_legacy_formats) {
+     snprintf(line, sizeof(line),
+-             "DBY-U38 FMT: bgra=%u cbga=%u half=%u rej=%u last=%x dpu=%u g8=%u g16=%u c8=%u c16=%u",
++             "DBY-U39 FMT: bgra=%u cbga=%u half=%u rej=%u last=%x dpu=%u g8=%u g16=%u c8=%u c16=%u",
+              (unsigned)native_legacy_formats[0], (unsigned)native_legacy_formats[1],
+              (unsigned)native_legacy_formats[2], (unsigned)native_legacy_formats[3],
+              (unsigned)native_legacy_formats[4], (unsigned)native_legacy_formats[5],
+              (unsigned)native_legacy_formats[6], (unsigned)native_legacy_formats[7],
+              (unsigned)native_legacy_formats[8], (unsigned)native_legacy_formats[9]);
+   } else {
+-    snprintf(line, sizeof(line), "DBY-U38 FMT: unavailable");
++    snprintf(line, sizeof(line), "DBY-U39 FMT: unavailable");
+   }
+   DBY_DIAG_EMIT(line);
+ 
+@@ -827,7 +827,7 @@
+   unsigned mf2 = &native_adreno_mount_fail ? (unsigned)native_adreno_mount_fail[2] : 0u;
+   unsigned mf3 = &native_adreno_mount_fail ? (unsigned)native_adreno_mount_fail[3] : 0u;
+   snprintf(line, sizeof(line),
+-           "DBY-U38 DRAW: api=%u/%u/%x sub=%u/%u ring=%u/%u to=%u psn=%u mf=%u/%x/%u/%u",
++           "DBY-U39 DRAW: api=%u/%u/%x sub=%u/%u ring=%u/%u to=%u psn=%u mf=%u/%x/%u/%u",
+            dm->calls, dm->last_selector, dm->last_status,
+            requests, errors,
+            dby_gpu_live[0], dby_gpu_live[1], dby_gpu_live[2], dby_gpu_live[3],
+@@ -835,13 +835,13 @@
+   DBY_DIAG_EMIT(line);
+ 
+   if (dm->report[0] || dm->report2[0]) {
+-    snprintf(line, sizeof(line), "DBY-U38 TU: %.63s | %.63s", dm->report, dm->report2);
++    snprintf(line, sizeof(line), "DBY-U39 TU: %.63s | %.63s", dm->report, dm->report2);
+     DBY_DIAG_EMIT(line);
+   }
+ 
+   for (unsigned grp = 0u; grp < 8u; grp += 4u) {
+     char cli_buf[180];
+-    int pos = snprintf(cli_buf, sizeof(cli_buf), "DBY-U38 CLI:");
++    int pos = snprintf(cli_buf, sizeof(cli_buf), "DBY-U39 CLI:");
+     unsigned any = 0u;
+     for (unsigned j = grp; j < grp + 4u; ++j) {
+       struct NativeAdrenoClientRecord *c = &native_adreno_client_log[j];
+@@ -860,7 +860,7 @@
+   for (unsigned i = 0u; i < 10u; ++i) {
+     unsigned slot = (dby_recent_exit_idx + i) % 10u;
+     if (dby_recent_exits[slot][0] != '\0') {
+-      snprintf(line, sizeof(line), "DBY-U38 R%u: %s", i, dby_recent_exits[slot]);
++      snprintf(line, sizeof(line), "DBY-U39 R%u: %s", i, dby_recent_exits[slot]);
+       DBY_DIAG_EMIT(line);
+     }
+   }
+@@ -914,18 +914,18 @@
+   if(xpc_info[2])proc_name((int)xpc_info[2],dp_name,16);
+   xpc_svc[47]='\0';
+   char line[150]={0}, xline[160]={0}, sline[160]={0}, bt0[160]={0}, bt1[160]={0};
+-  snprintf(line,sizeof line,"DBY-U38 PEER: 0=%s 1=%s 2=%s 3=%s 4=%s 5=%s",names[0],names[1],names[2],names[3],names[4],names[5]);
+-  snprintf(xline,sizeof xline,"DBY-U38 XPC: hops=%u dst=%u/%u/%u thr=%u/%u dp=%.16s svc=%.47s",
++  snprintf(line,sizeof line,"DBY-U39 PEER: 0=%s 1=%s 2=%s 3=%s 4=%s 5=%s",names[0],names[1],names[2],names[3],names[4],names[5]);
++  snprintf(xline,sizeof xline,"DBY-U39 XPC: hops=%u dst=%u/%u/%u thr=%u/%u dp=%.16s svc=%.47s",
+     xpc_info[0],xpc_info[1],xpc_info[2],xpc_info[3],xpc_info[4],xpc_info[5],dp_name,xpc_svc);
+-  snprintf(sline,sizeof sline,"DBY-U38 SYNC: th=%u kr=%x st=%u/%u/%u m=%x snd=%u/%u/%u/%u/%d/%u sp=%.16s hp=%.16s",
++  snprintf(sline,sizeof sline,"DBY-U39 SYNC: th=%u kr=%x st=%u/%u/%u m=%x snd=%u/%u/%u/%u/%d/%u sp=%.16s hp=%.16s",
+     sync_info[0],sync_info[2],sync_info[3],sync_info[4],sync_info[5],sync_info[6],
+     sync_info[7],sync_info[8],sync_info[9],sync_info[10],(int)sync_info[11],sync_info[12],
+     sp_name,hp_name);
+-  snprintf(bt0,sizeof bt0,"DBY-U38 SYNCBT0: th=%u n=%u %llx %llx %llx %llx %llx %llx",
++  snprintf(bt0,sizeof bt0,"DBY-U39 SYNCBT0: th=%u n=%u %llx %llx %llx %llx %llx %llx",
+     sync_info[0],sync_info[13],
+     (unsigned long long)sync_bt[0],(unsigned long long)sync_bt[1],(unsigned long long)sync_bt[2],
+     (unsigned long long)sync_bt[3],(unsigned long long)sync_bt[4],(unsigned long long)sync_bt[5]);
+-  snprintf(bt1,sizeof bt1,"DBY-U38 SYNCBT1: %llx %llx %llx %llx %llx %llx",
++  snprintf(bt1,sizeof bt1,"DBY-U39 SYNCBT1: %llx %llx %llx %llx %llx %llx",
+     (unsigned long long)sync_bt[6],(unsigned long long)sync_bt[7],(unsigned long long)sync_bt[8],
+     (unsigned long long)sync_bt[9],(unsigned long long)sync_bt[10],(unsigned long long)sync_bt[11]);
+   if(__atomic_exchange_n(&dby_diag_lock,1,__ATOMIC_ACQUIRE))return;
+@@ -1016,27 +1016,27 @@
+  if(staged38 || read38 || batching38)__builtin_trap();
+  batching38=1;
+  char line[240];
+- snprintf(line,sizeof line,"DBY-U38 USB: poll=%u miss=%u ack=%u refuse=%u gen=%u cfg=%u dtr=%u link=%u ep0=%u ev=%x",
++ snprintf(line,sizeof line,"DBY-U39 USB: poll=%u miss=%u ack=%u refuse=%u gen=%u cfg=%u dtr=%u link=%u ep0=%u ev=%x",
+           st->poll_calls,st->poll_misses,(unsigned)st->control_replies,st->tx_refused,st->rx_generation,
+           st->configured,st->dtr,st->link,st->ep0,st->last_event);
+  dby_usb_line(line);
+- snprintf(line,sizeof line,"DBY-U38 USB: resets=%u disc=%u conn=%u setup=%u erratic=%u dup=%u stale=%u tx=%u bp=%u cont=%u",
++ snprintf(line,sizeof line,"DBY-U39 USB: resets=%u disc=%u conn=%u setup=%u erratic=%u dup=%u stale=%u tx=%u bp=%u cont=%u",
+           st->resets,st->disconnects,st->connects,st->setups,st->erratic,st->duplicates,st->stale,
+           (unsigned)st->transport_pending,(unsigned)st->buffer_pending,(unsigned)st->buffer_contended);
+  dby_usb_line(line);
+- snprintf(line,sizeof line,"DBY-U38 EP0: flags=%x arms=%u setup=%u",st->setup_flags,st->setup_arms,st->setups);
++ snprintf(line,sizeof line,"DBY-U39 EP0: flags=%x arms=%u setup=%u",st->setup_flags,st->setup_arms,st->setups);
+  dby_usb_line(line);
+- snprintf(line,sizeof line,"DBY-U38 RESET: n=%u priorStale=%u prev=%x flags=%x dsts=%x inactive=%u hwo=%u offline=%u closed=%u",
++ snprintf(line,sizeof line,"DBY-U39 RESET: n=%u priorStale=%u prev=%x flags=%x dsts=%x inactive=%u hwo=%u offline=%u closed=%u",
+           st->resets,st->reset_stale,st->reset_prev,st->reset_flags,st->reset_dsts,
+           st->stale_kind[0],st->stale_kind[1],st->stale_kind[2],st->stale_kind[3]);
+  dby_usb_line(line);
+  extern uint32_t dby38_video[10];
+  unsigned video[10];
+  for(unsigned i=0;i<10;i++)video[i]=__atomic_load_n(dby38_video+i,__ATOMIC_ACQUIRE);
+- snprintf(line,sizeof line,"DBY-U38 VIDEO: open=%u lastMiB=%u c128=%u imports=%u fail=%u rc=%x reqKiB=%u peakKiB=%u allocErr=%u mapErr=%u",
++ snprintf(line,sizeof line,"DBY-U39 VIDEO: open=%u lastMiB=%u c128=%u imports=%u fail=%u rc=%x reqKiB=%u peakKiB=%u allocErr=%u mapErr=%u",
+    video[0],video[1],video[2],video[3],video[4],video[5],video[6],video[7],video[8],video[9]);
+  dby_usb_line(line);
+- snprintf(line,sizeof line,"DBY-U38 OUT: retry=%u partial=%u full=%u busy=%u first=%u clip=%u stream=%u",
++ snprintf(line,sizeof line,"DBY-U39 OUT: retry=%u partial=%u full=%u busy=%u first=%u clip=%u stream=%u",
+     retry38,partial38,full38,busy38,first38,__atomic_load_n(&clip38,__ATOMIC_RELAXED),__atomic_load_n(&stream38,__ATOMIC_RELAXED));
+  dby_usb_line(line);
+  dby_emit_post_gpu_report(dby_time_s);
+@@ -1068,7 +1068,7 @@
+   char clean[DBY_DIAG_NAME_LEN];
+   char line[160];
+   dby_sanitize_name(name, clean);
+-  snprintf(line, sizeof(line), "DBY-U38 CRIT: pid=%d %s st=%lu", pid, clean, status);
++  snprintf(line, sizeof(line), "DBY-U39 CRIT: pid=%d %s st=%lu", pid, clean, status);
+   DBY_DIAG_EMIT(line);
+   dby_emit_stat_line();
+   __atomic_store_n(&dby_diag_lock, 0, __ATOMIC_RELEASE);
+@@ -1112,7 +1112,7 @@
+       if (dby_milestones[i].count < DBY_DIAG_MAX_EXEC_PER_MILESTONE) {
+         dby_milestones[i].count++;
+         char line[160];
+-        snprintf(line, sizeof(line), "DBY-U38 EXEC: %s[%d] cnt=%u stage=loaded",
++        snprintf(line, sizeof(line), "DBY-U39 EXEC: %s[%d] cnt=%u stage=loaded",
+                  clean, pid, dby_milestones[i].count);
+         DBY_DIAG_EMIT(line);
+         if (dby_str_eq(clean, "WindowServer") && dby_milestones[i].count == 1u) {
+@@ -1218,7 +1218,7 @@
+   if (dby_exit_lines < DBY_DIAG_MAX_EXIT_LINES && dby_should_log_repeat(cnt)) {
+     char line[160];
+     snprintf(line, sizeof(line),
+-             "DBY-U38 EXIT: %s[%d] st=0x%x sig=%d rc=%d ns=%u code=0x%llx cnt=%u",
++             "DBY-U39 EXIT: %s[%d] st=0x%x sig=%d rc=%d ns=%u code=0x%llx cnt=%u",
+              pre_clean, pid, (unsigned)status, sig, rc, exit_ns,
+              (unsigned long long)exit_code, cnt);
+     DBY_DIAG_EMIT(line);

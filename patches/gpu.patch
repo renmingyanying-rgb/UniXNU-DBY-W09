@@ -1,0 +1,338 @@
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -59,6 +59,16 @@
+  * timed-out waits that fence had seen when it did. */
+ /* [4] bus drains, [5] client halt acknowledge, [6] arbiter halt acknowledge, [7] the fence of the last drain, [8] drains after which that fence completed */
+ extern "C" {volatile uint32_t native_adreno_unstick[15];}
++extern "C" uint64_t dby39_watch_stats[24];
++extern "C" void dby39_cancel(uint32_t,uint32_t);
++static void dby39_recovery(unsigned index, IOReturn status) {
++    __atomic_fetch_add(dby39_watch_stats+index,1ULL,__ATOMIC_RELAXED);
++    if(status) {
++        __atomic_fetch_add(dby39_watch_stats+20,1ULL,__ATOMIC_RELAXED);
++        uint64_t zero=0;
++        __atomic_compare_exchange_n(dby39_watch_stats+21,&zero,(uint64_t(index)<<32)|uint32_t(status),false,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
++    }
++}
+ /* The IBs of the last submissions: [slot] fence, iova low/high, bytes, then the first 28 dwords of the first IB (read as the kernel maps it). */
+ extern "C" {volatile uint32_t native_adreno_ib_log[4][4+28];volatile uint32_t native_adreno_ib_log_count;}
+ /* Where a submission's time goes, in mach_absolute_time ticks summed over the successful ones (pipa 2026-10-25: Turnip's Submit call took
+@@ -347,14 +357,33 @@
+             pending=0;
+         } else {
+             native_adreno_unstick[0]=native_adreno_unstick[0]+1;native_adreno_unstick[1]=stall_fence_;stall_stage_=1;
+-            (void)vm_->invalidateTlb();(void)ring_->kick();
++            dby39_recovery(16,vm_->invalidateTlb());dby39_recovery(17,ring_->kick());
++        }
++    }
++    // Before disruptive stages, require both CP and timestamp to stay put.
++    // A large IB that is still advancing gets another full observation window.
++    if(now && (stage_due(stall_stage_,1,pending,750000) || stage_due(stall_stage_,3,pending,StallRestartUs))) {
++        uint32_t cp[NativeAdrenoRingStallWords]={};
++        const IOReturn snapshot=ring_->stallState(cp);
++        uint32_t actual=0;
++        const IOReturn sense=ring_->fenceValue(&actual);
++        if(snapshot || sense || int32_t(actual-last)>0) {
++            dby39_recovery(22,snapshot?snapshot:sense?sense:kIOReturnIOError);
++            return;
++        }
++        if(actual!=observed)return; // progressed while sampling
++        if(!stall_cp_valid_ || cp[8]!=stall_last_rptr_ || cp[10]!=stall_last_ib1_ || cp[12]!=stall_last_rem_) {
++            stall_last_rptr_=cp[8];stall_last_ib1_=cp[10];stall_last_rem_=cp[12];stall_cp_valid_=true;
++            stall_began_us_=now;
++            __atomic_fetch_add(dby39_watch_stats+23,1ULL,__ATOMIC_RELAXED);
++            return;
+         }
+     }
+     /* Still stopped well after that: the way a6xx drains the bus before a reset, which lets a write that was never acknowledged end. */
+     if(now && stage_due(stall_stage_,1,pending,750000)) {
+         uint32_t ack[2]={};
+         native_adreno_unstick[4]=native_adreno_unstick[4]+1;native_adreno_unstick[7]=stall_fence_;stall_stage_=3;
+-        (void)ring_->drainBus(ack);
++        dby39_recovery(18,ring_->drainBus(ack));
+         native_adreno_unstick[5]=ack[0];native_adreno_unstick[6]=ack[1];
+     }
+     /* The bus is drained and the CP still has not moved: invoke the board's GPU restart, which resets the GPU and
+@@ -363,7 +392,7 @@
+         stall_stage_=4;
+         if(restart_) {
+             NativeAdrenoRecovery result{};
+-            (void)recover(restart_,restart_cookie_,clock,&result,0);
++            dby39_recovery(19,recover(restart_,restart_cookie_,clock,&result,0));
+             return;
+         }
+     }
+@@ -441,6 +470,9 @@
+     if(!fault_status)fault_status=fault[0];
+     out->fault_status=fault_status;
+     if(native_adreno_bank_fault_end)(void)native_adreno_bank_fault_end(0);
++    // A restart releases job references, but cancelled timestamps are not
++    // evidence of an executed IB and must never be counted as real GPU work.
++    dby39_cancel(fence,last);
+     const IOReturn status=restart(cookie,ring_,last);
+     out->status=status;
+     if(status)return poison();
+--- a/NativeAdrenoClientAllocator.h
++++ b/NativeAdrenoClientAllocator.h
+@@ -29,6 +29,7 @@
+         aperture_start_ = aperture_start & ~(PageBytes - 1ull);
+         aperture_bytes_ = aperture_bytes & ~(PageBytes - 1ull);
+         slots_mask_ = 0u;
++        split_=false;
+         free_count_ = 0u;
+         if (aperture_bytes_ >= PageBytes) {
+             free_[0] = {aperture_start_, aperture_bytes_};
+@@ -36,6 +37,15 @@
+         }
+     }
+ 
++    // The DBY GPU page tables cover all 32 bits. Keep the bridge and
++    // the highest 256 MiB completely outside the native address allocator.
++    bool extendDby(unsigned input) {
++        if(input!=32u || split_ || slots_mask_ || free_count_!=1 ||
++           free_[0].start!=0x04000000ull || free_[0].bytes!=0x74000000ull)return false;
++        free_[1]={0x80000000ull,0x70000000ull};
++        free_count_=2;split_=true;
++        return true;
++    }
+     bool allocate(bool is_render_server, uint32_t *slot_out,
+                   uint64_t *va_start_out, uint64_t *va_bytes_out, bool compactDesktop=false, bool lightPeer=false, bool decoder=false) {
+         if (!slot_out || !va_start_out || !va_bytes_out) return false;
+@@ -71,7 +81,7 @@
+         static const uint64_t desktopRender[RenderServerSizes]={
+             1024ull<<20,576ull<<20,512ull<<20,256ull<<20
+         };
+-        if(compactDesktop && is_render_server)prefs=desktopRender;
++        if(compactDesktop && is_render_server && !split_)prefs=desktopRender;
+         const size_t first=compactDesktop && (is_render_server || !decoder)?(!is_render_server && lightPeer?2u:1u):0u;
+         for (size_t p = first; p < pref_count; ++p) {
+             if (takeVa(prefs[p], is_render_server, &chosen_start)) {
+@@ -119,10 +129,20 @@
+     }
+ 
+ private:
++    bool split_=false;
+     bool takeVa(uint64_t bytes, bool from_low, uint64_t *start_out) {
+         int best = -1;
+         for (size_t i = 0; i < free_count_; ++i) {
+             if (free_[i].bytes < bytes) continue;
++            if(split_) {
++                const bool high=free_[i].start>=0x80000000ull;
++                if(from_low && high)continue;
++                // Use low space first. Keep the render server's contiguous
++                // 768 MiB available even if helpers start before it.
++                if(!from_low && !high && !(slots_mask_&1u) && free_[i].start<0x34000000ull &&
++                   free_[i].start+free_[i].bytes-bytes<0x34000000ull)continue;
++                if(high && best>=0 && free_[best].start<0x80000000ull)continue;
++            }
+             if (from_low) {
+                 /* Render server takes the lowest fitting interval (0x20000000..). */
+                 best = static_cast<int>(i);
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -23,6 +23,9 @@
+ #include "NativeAdrenoDeferredReclaim.h"
+ #include "NativeAdrenoGlSurfaceTable.h"
+ #include "NativeAdrenoClientAllocator.h"
++#include "NativeAdrenoGpuContext.h"
++static_assert(GpuApertureBytes==0x100000000ull && NativeAdrenoGpuContext::TablePages==2053 &&
++              NativeAdrenoSmmuContext::MaxLeaves==(1u<<20),"DBY 32-bit page table coverage");
+ #include "NativeAdrenoMailboxBackoff.h"
+ 
+ extern "C" void proc_selfname(char *, int);
+@@ -141,7 +144,11 @@
+ static void dby38_add(unsigned i){__atomic_fetch_add(dby38_video+i,1u,__ATOMIC_RELAXED);}
+ uint64_t dby36_role[3][11]; // submit, lock, dispatch, failure, wait, waitUs, waitFail, slice, short, poll, firstError
+ uint64_t dby36_q[3][8];
+-uint32_t dby36_alloc[7]={0,0,0,0,0,0,1856}; // light, fallback, first, refused, last server MiB, peak server KiB, low water MiB
++uint32_t dby39_region[8]; // high, large peer, large128, small, map, map failures, first map rc, first refused
++static bool dby39_large(const char *n) {
++    return !strcmp(n,"iconservicesagent") || !strcmp(n,"WallpaperAgent");
++}
++uint32_t dby36_alloc[7]={0,0,0,0,0,0,3648}; // light, fallback, first, refused, last server MiB, peak server KiB, low water MiB
+ static_assert(NativeAdrenoAbiMaxQueues==8,"DBY queue telemetry");
+ __attribute__((noinline)) unsigned dby36_slice(uint64_t left,uint64_t elapsed){
+     const unsigned cap=elapsed<12000?1000u:10000u;
+@@ -165,7 +172,7 @@
+  * boxes, none of which had a native device), 170 MiB each (page aligned). int-198: iconservicesagent reached 128 MiB into its window and then lost its
+  * Metal device; whether the window is the cause is what the [gpu windows] log row decides before these sizes change. */
+ enum : unsigned {NativeAdrenoMaxClients=NativeAdrenoClientAllocator::MaxClients};
+-/* Keep NativeAdreno inside [0x04000000, 0x78000000) so it never overlaps PipaHakiosMetalBridge [0x78000000, 0x80000000). */
++/* Low client bank. The second bank starts at the exclusive end of PipaHakiosMetalBridge. */
+ enum : uint64_t {
+     NativeAdrenoDefaultVaStart=0x04000000ull,
+     NativeAdrenoDefaultVaBytes=0x74000000ull,
+@@ -385,8 +392,12 @@
+     if(kernel)slot=g.kernel_client?NativeAdrenoMaxClients:0;
+     else {
+         const bool is_rs=!strncmp(name_,"backboardd",sizeof name_);
+-        alloc_taken=g.alloc.allocate(is_rs,&slot,&win_start,&win_bytes,true,dby36_light(name_),dby38_decoder(name_));
+-        if(!alloc_taken)__atomic_fetch_add(dby36_alloc+3,1u,__ATOMIC_RELAXED);
++        alloc_taken=g.alloc.allocate(is_rs,&slot,&win_start,&win_bytes,true,dby36_light(name_),dby38_decoder(name_) || dby39_large(name_));
++        if(!alloc_taken) {
++            __atomic_fetch_add(dby36_alloc+3,1u,__ATOMIC_RELAXED);
++            unsigned zero=0;
++            __atomic_compare_exchange_n(dby39_region+7,&zero,is_rs?1u:dby39_large(name_)?2u:3u,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
++        }
+     }
+     const IOReturn opened=slot<NativeAdrenoMaxClients?core->open(NativeAdrenoAbiVersion,g.vm,g.submit,g.ring,g.input_bits,g.output_bits):kIOReturnNoSpace;
+     if(opened!=kIOReturnSuccess) {
+@@ -418,7 +429,10 @@
+                 const bool render=!strncmp(name_,"backboardd",sizeof name_);
+                 const bool light=!render && dby36_light(name_);
+                 const bool decoder=dby38_decoder(name_);
+-                const uint64_t want=(render?576ull:decoder?128ull:light?32ull:64ull)<<20;
++                const bool large=dby39_large(name_);
++                if(win_start>=0x80000000ull)__atomic_fetch_add(dby39_region,1u,__ATOMIC_RELAXED);
++                if(large)__atomic_fetch_add(dby39_region+1,1u,__ATOMIC_RELAXED);
++                const uint64_t want=(render?768ull:(decoder || large)?128ull:light?32ull:64ull)<<20;
+                 if(decoder){
+                     dby38_add(0);
+                     __atomic_store_n(dby38_video+1,unsigned(win_bytes>>20),__ATOMIC_RELAXED);
+@@ -434,8 +448,11 @@
+                 if(remaining<__atomic_load_n(dby36_alloc+6,__ATOMIC_RELAXED))
+                     __atomic_store_n(dby36_alloc+6,remaining,__ATOMIC_RELAXED);
+                 const unsigned tier=render?0u:win_bytes==(64ull<<20)?1u:2u;
+-                if(!render && win_bytes==(128ull<<20))dby38_add(2);
+-                else __atomic_fetch_add(gr_windows+tier,1u,__ATOMIC_RELAXED);
++                if(!render && win_bytes==(128ull<<20)){
++                    if(decoder)dby38_add(2);
++                    else __atomic_fetch_add(dby39_region+2,1u,__ATOMIC_RELAXED);
++                }else if(large || decoder)__atomic_fetch_add(dby39_region+3,1u,__ATOMIC_RELAXED);
++                if(render || win_bytes!=(128ull<<20))__atomic_fetch_add(gr_windows+tier,1u,__ATOMIC_RELAXED);
+                 const unsigned active=g.alloc.activeClients();
+                 if(active>__atomic_load_n(gr_windows+3,__ATOMIC_RELAXED))
+                     __atomic_store_n(gr_windows+3,active,__ATOMIC_RELAXED);
+@@ -657,6 +674,96 @@
+ /* Fence waits as the callers see them (int-147; method 6's own statistics count every poll): [0] waits, [1] us waited in total, [2] pauses
+  * taken outside the connection lock, [3] the longest wait in us. */
+ extern "C" {volatile uint64_t native_adreno_wait_outer[4];}
++// DBY-W09: independent hardware progress sampling. The GPU thread calls
++// only after publication. Neither servicing a poll nor a lock miss resets time.
++extern "C" {
++uint64_t dby39_watch_stats[24];
++extern unsigned dby39_reset_epoch;
++}
++static void w39(unsigned i,uint64_t n=1) {
++    __atomic_fetch_add(dby39_watch_stats+i,n,__ATOMIC_RELAXED);
++}
++static void err39(unsigned i,IOReturn rc) {
++    w39(i);
++    uint64_t zero=0;
++    __atomic_compare_exchange_n(dby39_watch_stats+8,&zero,uint64_t(uint32_t(rc)),false,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
++}
++extern "C" __attribute__((noinline)) void dby39_watch() {
++    static uint64_t first=0,checked=0;
++    static uint32_t tail=0;
++    w39(0);
++    if(!IOLockTryLock(g.lock)) {w39(1);return;}
++    const uint32_t end=g.ring->lastSubmitted();
++    uint32_t seen=0;
++    const IOReturn rc=g.ring->fenceValue(&seen);
++    if(rc || int32_t(seen-end)>0 || g.submit->poisoned()) {
++        err39(2,rc?rc:kIOReturnIOError);
++        first=0;
++    } else if(seen==end) {
++        first=0;
++    } else {
++        const uint64_t now=g.clock.now_us(g.clock.cookie);
++        w39(3);
++        if(!first || seen!=tail) {
++            checked=first=now;tail=seen;
++        } else if(now-checked>=50000u) {
++            checked=now;
++            const uint64_t elapsed=now-first;
++            w39(4);
++            if(elapsed>__atomic_load_n(dby39_watch_stats+5,__ATOMIC_RELAXED))
++                __atomic_store_n(dby39_watch_stats+5,elapsed,__ATOMIC_RELAXED);
++            __atomic_store_n(dby39_watch_stats+6,uint64_t(seen+1),__ATOMIC_RELAXED);
++            const NativeAdrenoRingClock spin{g.clock.cookie,g.clock.now_us,nullptr,nullptr};
++            // Check the oldest pending timestamp under g.lock. A race with
++            // normal retirement must flow through submit's ordinary release.
++            const IOReturn result=g.submit->wait(seen+1,&spin,1u);
++            if(result && result!=kIOReturnTimeout)err39(7,result);
++            if(result!=kIOReturnTimeout)first=0;
++        }
++    }
++    IOLockUnlock(g.lock);
++}
++// Enter and leave holding g.lock. Never use a job pointer or a connection
++// core across sleep. Let a genuine retirement win before charging the budget.
++static __attribute__((noinline)) IOReturn dby39_room(const bool &live,const bool &closing) {
++    const uint64_t start=g.clock.now_us(g.clock.cookie);
++    const unsigned epoch=__atomic_load_n(&dby39_reset_epoch,__ATOMIC_ACQUIRE);
++    w39(9);
++    for(;;) {
++        if(!__atomic_load_n(&live,__ATOMIC_ACQUIRE) || __atomic_load_n(&closing,__ATOMIC_ACQUIRE)) {
++            err39(15,kIOReturnNotReady);return kIOReturnNotReady;
++        }
++        if(epoch!=__atomic_load_n(&dby39_reset_epoch,__ATOMIC_ACQUIRE)) {
++            err39(15,kIOReturnAborted);return kIOReturnAborted;
++        }
++        const IOReturn sweep=g.submit->retireCompleted();
++        if(sweep) {err39(15,sweep);return sweep;}
++        if(g.submit->outstanding()<8u) {w39(10);return kIOReturnSuccess;}
++        const uint64_t elapsed=g.clock.now_us(g.clock.cookie)-start;
++        if(elapsed>=24000u) {err39(13,kIOReturnBusy);return kIOReturnBusy;}
++        uint32_t hw=0;
++        const IOReturn rc=g.ring->fenceValue(&hw);
++        const uint32_t end=g.ring->lastSubmitted();
++        if(rc || int32_t(hw-end)>0) {
++            const IOReturn bad=rc?rc:kIOReturnIOError;
++            err39(15,bad);return bad;
++        }
++        if(hw==end)continue;
++        struct Wait39 {NativeAdrenoRing *ring;uint32_t fence;} ctx{g.ring,hw+1};
++        auto passed=[](void *v)->bool {
++            const Wait39 *c=static_cast<const Wait39 *>(v);
++            return c->ring->fencePassed(c->fence);
++        };
++        const uint32_t slice=elapsed<22000u?2000u:uint32_t(24000u-elapsed);
++        const uint64_t before=g.clock.now_us(g.clock.cookie);
++        IOLockUnlock(g.lock);
++        const int error=g.clock.sleep_fence(g.clock.cookie,passed,&ctx,slice);
++        IOLockLock(g.lock);
++        w39(11);w39(12,g.clock.now_us(g.clock.cookie)-before);
++        if(error) {err39(14,kIOReturnAborted);return kIOReturnAborted;}
++    }
++}
++
+ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
+ {
+     if(method==NativeAdrenoMethodSetMetadata && input && input_size==sizeof(NativeAdrenoAbiMetadata)) {
+@@ -736,9 +843,17 @@
+         const bool trace36=method==NativeAdrenoMethodSubmit;
+         const uint64_t begin36=trace36?g.clock.now_us(g.clock.cookie):0;
+         IOLockLock(g.lock);
++        const IOReturn room39=trace36 && g.submit->outstanding()>=8u?dby39_room(connection->live_,connection->closing_):kIOReturnSuccess;
+         const uint64_t got36=trace36?g.clock.now_us(g.clock.cookie):0;
+         if(method==NativeAdrenoMethodBoMap)dby35_outside[2]=0;
+-        status=(connection->live_ && !connection->closing_)?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;
++        status=room39?room39:(connection->live_ && !connection->closing_)?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;
++        if(method==NativeAdrenoMethodBoMap && connection->live_ && !connection->kernel_ && connection->va_start_>=0x80000000ull) {
++            __atomic_fetch_add(dby39_region+(status?5:4),1u,__ATOMIC_RELAXED);
++            if(status) {
++                unsigned zero=0;
++                __atomic_compare_exchange_n(dby39_region+6,&zero,uint32_t(status),false,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
++            }
++        }
+         if(trace36){
+             const auto end36=g.clock.now_us(g.clock.cookie);
+             dby36_record(role36,1,got36-begin36);
+@@ -1394,6 +1509,8 @@
+     uint32_t input_bits,uint32_t output_bits)
+ {
+     if(g.published || !vm || !submit || !ring || !clock || !clock->now_us)return kIOReturnBadArgument;
++    if(input_bits!=32 || !clock->sleep_fence || !info || info->va_start!=NativeAdrenoDefaultVaStart ||
++       info->va_size!=NativeAdrenoDefaultVaBytes)return kIOReturnUnsupported;
+     g.lock=IOLockAlloc();
+     gGlSurfaceLock=IOLockAlloc();
+     NativeAdrenoGpuPublished *service=new NativeAdrenoGpuPublished;
+@@ -1409,6 +1526,7 @@
+     if(va_start<NativeAdrenoVaCeiling && va_bytes>NativeAdrenoVaCeiling-va_start)
+         va_bytes=NativeAdrenoVaCeiling-va_start;
+     g.alloc.init(va_start,va_bytes);
++    if(!g.alloc.extendDby(input_bits))panic("DBY GPU VA layout changed");
+     /* GpuProbe installs the restart hook before publication: hand it to the submission object now.
+      * Post-reset reclaim runs under the already-held g.lock inside recover() to avoid self-deadlock. */
+     submit->setRestart(g.restart,g.restart_cookie);
